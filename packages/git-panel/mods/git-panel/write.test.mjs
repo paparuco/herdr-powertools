@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { events, functionsFrom, view } from "../../../../docs/tests/mod-view.mjs";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const source = name => new URL(`./${name}.js`, import.meta.url);
 
@@ -73,10 +74,19 @@ test("Copilot MCP inventory failure preserves the draft and does not launch gene
   assert.equal(panel.drafts.get(panel.draftKey).suggestion, undefined);
 });
 
+async function cliCommand(file) {
+  if (!/\.cmd$/i.test(file)) return { file, args: [] };
+  // npm's global and project-local shims both resolve their package from here.
+  const manifest = createRequire(resolve(file)).resolve("@github/copilot/package.json");
+  const { bin } = JSON.parse(await readFile(manifest, "utf8"));
+  const entry = typeof bin === "string" ? bin : bin.copilot;
+  return { file: process.execPath, args: [resolve(dirname(manifest), entry)] };
+}
+
 // Opt in to the installed CLI, never the owner's Copilot configuration or a real provider.
 const cli = process.env.COPILOT_WRITER_TEST_CLI;
-for (const id of ["copilot:auto", "copilot:gpt-5.3-codex"]) {
-  test(`${id} exposes no tools to a model through the real CLI`, { skip: !cli, timeout: 20000 }, async t => {
+for (const mode of ["native", "npm-global", "npm-local"]) for (const id of ["copilot:auto", "copilot:gpt-5.3-codex"]) {
+  test(`${id} exposes no tools through the real CLI (${mode})`, { skip: !cli, timeout: 20000 }, async t => {
     const root = await mkdtemp(join(tmpdir(), "writer-tools-"));
     const requests = [], message = "fix(search): match queries case-insensitively";
     const server = createServer(async (req, res) => {
@@ -105,6 +115,22 @@ for (const id of ["copilot:auto", "copilot:gpt-5.3-codex"]) {
       await rm(root, { recursive: true, force: true });
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    let command = await cliCommand(cli);
+    if (mode !== "native") {
+      const prefix = join(root, "npm prefix with spaces"), packageRoot = join(prefix, "node_modules", "@github", "copilot");
+      const shim = mode === "npm-global" ? join(prefix, "copilot.cmd") : join(prefix, "node_modules", ".bin", "copilot.cmd");
+      await mkdir(packageRoot, { recursive: true });
+      await mkdir(dirname(shim), { recursive: true });
+      await writeFile(join(packageRoot, "package.json"), JSON.stringify({ name: "@github/copilot", type: "module", bin: { copilot: "npm-loader.js" } }));
+      await writeFile(join(packageRoot, "npm-loader.js"), `import { spawn } from "node:child_process";
+const child = spawn(${JSON.stringify(command.file)}, [...${JSON.stringify(command.args)}, ...process.argv.slice(2)], { stdio: "inherit" });
+child.on("error", error => { console.error(error.message); process.exitCode = 1; });
+child.on("exit", code => { process.exitCode = code ?? 1; });
+`);
+      // This must never run: the JavaScript entry point, not the shell shim, is launched.
+      await writeFile(shim, "@echo off\r\nexit /b 1\r\n");
+      command = await cliCommand(shim);
+    }
     // Allow only platform process essentials; no inherited credentials or GIT_ variables.
     const env = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "PATHEXT", "TMPDIR", "TMP", "TEMP"]
       .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
@@ -117,17 +143,21 @@ for (const id of ["copilot:auto", "copilot:gpt-5.3-codex"]) {
       COPILOT_AUTO_UPDATE: "false", DO_NOT_TRACK: "1", NO_COLOR: "1",
     });
     const exec = (_command, args, options) => new Promise((resolve, reject) => {
-      const child = execFile(cli, args, { cwd: options.cwd, env, timeout: 10000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      const child = execFile(command.file, [...command.args, ...args], { cwd: options.cwd, env, timeout: 10000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
         if (error && typeof error.code !== "number") reject(error);
         else resolve({ code: error?.code ?? 0, stdout, stderr });
       });
       child.stdin.end();
     });
     const api = functionsFrom(source("write"), { exec, home: () => root }, ["writer", "prompt", "write"]);
-    const text = api.prompt({ stat: "search.js | 2 +-", diff: "- return name.includes(query);\n+ return name.toLowerCase().includes(query.toLowerCase());", added: "", earlier: [], branch: "fix/search-case" });
+    const marker = "literal & | < > % ! $ ' \" \\ $(not-a-command)";
+    const text = api.prompt({ stat: "search.js | 2 +-", diff: `- return name.includes(query);\n+ return name.toLowerCase().includes(query.toLowerCase());\n+ // ${marker}`, added: "", earlier: [], branch: "fix/search-case" });
     const result = await api.write(api.writer(id), text);
     assert.equal(result.message, message, result.error);
     assert.ok(requests.length > 0, "The CLI must send an actual model request");
     for (const request of requests) assert.deepEqual(request.tools ?? [], [], "No file, shell or other tools may reach the model");
+    const userText = requests.flatMap(request => request.messages ?? []).filter(message => message.role === "user")
+      .flatMap(message => typeof message.content === "string" ? [message.content] : message.content.filter(part => part.type === "text").map(part => part.text));
+    assert.ok(userText.some(text => text.includes(marker)), "Prompt punctuation must reach the model literally, without a shell");
   });
 }
