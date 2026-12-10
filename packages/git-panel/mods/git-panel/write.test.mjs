@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { events, functionsFrom, view } from "../../../../docs/tests/mod-view.mjs";
+import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const source = name => new URL(`./${name}.js`, import.meta.url);
 
@@ -67,3 +72,62 @@ test("Copilot MCP inventory failure preserves the draft and does not launch gene
   assert.equal(panel.note.error, "Copilot · Auto could not list MCP servers: MCP configuration is unreadable");
   assert.equal(panel.drafts.get(panel.draftKey).suggestion, undefined);
 });
+
+// Opt in to the installed CLI, never the owner's Copilot configuration or a real provider.
+const cli = process.env.COPILOT_WRITER_TEST_CLI;
+for (const id of ["copilot:auto", "copilot:gpt-5.3-codex"]) {
+  test(`${id} exposes no tools to a model through the real CLI`, { skip: !cli, timeout: 20000 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), "writer-tools-"));
+    const requests = [], message = "fix(search): match queries case-insensitively";
+    const server = createServer(async (req, res) => {
+      if (req.method !== "POST" || !req.url.endsWith("/chat/completions")) {
+        res.writeHead(404).end();
+        return;
+      }
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      requests.push(body);
+      const base = { id: "chatcmpl-fixture", created: 1, model: "gpt-5.3-codex" };
+      if (body.stream) {
+        res.setHeader("content-type", "text/event-stream");
+        res.write(`data: ${JSON.stringify({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: message }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ ...base, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+        res.end("data: [DONE]\n\n");
+      } else {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ ...base, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: message }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+      }
+    });
+    t.after(async () => {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      await rm(root, { recursive: true, force: true });
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    // Allow only platform process essentials; no inherited credentials or GIT_ variables.
+    const env = Object.fromEntries(["PATH", "SystemRoot", "WINDIR", "PATHEXT", "TMPDIR", "TMP", "TEMP"]
+      .filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+    Object.assign(env, {
+      HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root,
+      COPILOT_HOME: root, XDG_CONFIG_HOME: root, XDG_CACHE_HOME: root, XDG_STATE_HOME: root,
+      COPILOT_PROVIDER_BASE_URL: `http://127.0.0.1:${server.address().port}/v1`,
+      COPILOT_PROVIDER_TYPE: "openai", COPILOT_PROVIDER_WIRE_API: "completions",
+      COPILOT_PROVIDER_MODEL_ID: "gpt-5.3-codex", COPILOT_PROVIDER_API_KEY: "fixture",
+      COPILOT_AUTO_UPDATE: "false", DO_NOT_TRACK: "1", NO_COLOR: "1",
+    });
+    const exec = (_command, args, options) => new Promise((resolve, reject) => {
+      const child = execFile(cli, args, { cwd: options.cwd, env, timeout: 10000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        if (error && typeof error.code !== "number") reject(error);
+        else resolve({ code: error?.code ?? 0, stdout, stderr });
+      });
+      child.stdin.end();
+    });
+    const api = functionsFrom(source("write"), { exec, home: () => root }, ["writer", "prompt", "write"]);
+    const text = api.prompt({ stat: "search.js | 2 +-", diff: "- return name.includes(query);\n+ return name.toLowerCase().includes(query.toLowerCase());", added: "", earlier: [], branch: "fix/search-case" });
+    const result = await api.write(api.writer(id), text);
+    assert.equal(result.message, message, result.error);
+    assert.ok(requests.length > 0, "The CLI must send an actual model request");
+    for (const request of requests) assert.deepEqual(request.tools ?? [], [], "No file, shell or other tools may reach the model");
+  });
+}

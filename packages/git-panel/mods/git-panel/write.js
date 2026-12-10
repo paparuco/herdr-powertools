@@ -130,7 +130,8 @@ export async function write(who, text) {
     ? ["exec", "--model", who.model, "-c", 'model_reasoning_effort="low"', "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral", "--color", "never", text]
     : who.tool === "copilot"
     // Only the answer: no tools, built-in MCP servers, project instructions or remote export.
-    ? ["-p", text, "-s", "--model", who.model, ...(who.model === "auto" ? [] : ["--effort", "low"]), "--available-tools=", "--disable-builtin-mcps", "--no-custom-instructions", "--no-ask-user", "--no-auto-update", "--no-remote-export", "--no-color"]
+    // A nonempty allowlist matching no tool: CLI 1.0.64 ignores an empty value.
+    ? ["-p", text, "-s", "--model", who.model, ...(who.model === "auto" ? [] : ["--effort", "low"]), "--available-tools=__none__", "--disable-builtin-mcps", "--no-custom-instructions", "--no-ask-user", "--no-auto-update", "--no-remote-export", "--no-color"]
     // No tools, no MCP servers, no commands, no session kept.
     : ["-p", text, "--model", who.model, "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--output-format", "text"];
   try {
