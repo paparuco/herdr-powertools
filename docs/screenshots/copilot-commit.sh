@@ -69,7 +69,10 @@ at=$(/usr/bin/osascript -e 'tell application "Finder" to get bounds of window of
 printf '{"state":"windowed","bounds":[%s,900.0,650.0]}\n' "${at:-60.0,40.0}" > "$A/window.json"
 # Only fictional repository content, identities and history can appear in the shots.
 while read -r variable; do unset "$variable"; done < <(git rev-parse --local-env-vars)
-git -C "$R" init -q -b main
+# Ignore the caller's Git configuration and never install or run fixture hooks.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_NOSYSTEM=1
+git -C "$R" init -q -b main --template=
+git -C "$R" config core.hooksPath /dev/null
 git -C "$R" config user.name 'Demo Developer'
 git -C "$R" config user.email 'demo@example.com'
 cat > "$R/src/commit-writers.js" <<'JS'
