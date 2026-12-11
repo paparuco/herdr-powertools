@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { events, functionsFrom, view } from "../../../../docs/tests/mod-view.mjs";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
+import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -83,12 +84,89 @@ async function cliCommand(file) {
   return { file: process.execPath, args: [resolve(dirname(manifest), entry)] };
 }
 
+function runCli(command, args, { cwd, env, signal, timeout = 10000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let stopping, failure;
+    const stop = () => {
+      if (!child.pid || stopping) return;
+      stopping = process.platform === "win32"
+        ? new Promise((done, fail) => execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, error => error ? fail(error) : done()))
+        : Promise.resolve().then(() => {
+          try { process.kill(-child.pid, "SIGKILL"); }
+          catch (error) { if (error.code !== "ESRCH") throw error; }
+        });
+      stopping.catch(reject);
+    };
+    // spawn(), unlike execFile(), supports a separate POSIX process group.
+    const child = spawn(command.file, [...command.args, ...args], { cwd, env, detached: process.platform !== "win32" });
+    const output = { stdout: "", stderr: "" }, sizes = { stdout: 0, stderr: 0 };
+    for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", chunk => {
+      if (failure) return;
+      sizes[name] += Buffer.byteLength(chunk);
+      if (sizes[name] > 1024 * 1024) {
+        failure = new Error(`${name} exceeded maxBuffer`);
+        stop();
+      } else output[name] += chunk;
+    });
+    child.once("error", error => { failure = error; });
+    child.once("close", async (code, exitSignal) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      try {
+        await stopping;
+        if (failure) reject(failure);
+        else if (stopping) reject(signal?.aborted ? signal.reason : new Error("Program timed out"));
+        else if (exitSignal) reject(new Error(`CLI terminated by ${exitSignal}`));
+        else resolve({ code, ...output });
+      } catch (error) { reject(error); }
+    });
+    const timer = setTimeout(stop, timeout);
+    signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted) stop();
+    child.stdin.end();
+  });
+}
+
+for (const cause of ["timeout", "cancellation"]) for (const forwarded of [false, true]) {
+  test(`${cause} of a ${forwarded ? "forwarded" : "direct"} CLI leaves no live child`, { timeout: 5000 }, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let socket, connected;
+    const ready = new Promise(resolve => { connected = resolve; });
+    const server = createSocketServer();
+    const closed = new Promise(resolve => server.once("connection", connection => {
+      socket = connection;
+      socket.once("close", resolve);
+      connected();
+    }));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    // The stalled process holds this connection until it exits; teardown alone can end it.
+    const stalled = `require("node:net").createConnection(${server.address().port}, "127.0.0.1").on("end", () => process.exit(0));`;
+    const script = forwarded
+      ? `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(stalled)}], { stdio: "inherit" });`
+      : stalled;
+    const controller = new AbortController(), signal = AbortSignal.any([t.signal, controller.signal]);
+    const result = runCli({ file: process.execPath, args: [] }, ["-e", script], { signal });
+    const stopped = assert.rejects(result, cause === "timeout" ? /Program timed out/ : /Fixture cancelled/);
+    t.after(async () => {
+      socket?.end();
+      await result.catch(() => {});
+      await new Promise(resolve => server.close(resolve));
+    });
+    await ready;
+    if (cause === "timeout") t.mock.timers.tick(10000);
+    else controller.abort(new Error("Fixture cancelled"));
+    await stopped;
+    await closed;
+  });
+}
+
 // Opt in to the installed CLI, never the owner's Copilot configuration or a real provider.
 const cli = process.env.COPILOT_WRITER_TEST_CLI;
 for (const mode of ["native", "npm-global", "npm-local"]) for (const id of ["copilot:auto", "copilot:gpt-5.3-codex"]) {
   test(`${id} exposes no tools through the real CLI (${mode})`, { skip: !cli, timeout: 20000 }, async t => {
     const root = await mkdtemp(join(tmpdir(), "writer-tools-"));
     const requests = [], message = "fix(search): match queries case-insensitively";
+    let invocation;
     const server = createServer(async (req, res) => {
       if (req.method !== "POST" || !req.url.endsWith("/chat/completions")) {
         res.writeHead(404).end();
@@ -110,6 +188,7 @@ for (const mode of ["native", "npm-global", "npm-local"]) for (const id of ["cop
       }
     });
     t.after(async () => {
+      await invocation?.catch(() => {});
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));
       await rm(root, { recursive: true, force: true });
@@ -142,13 +221,7 @@ child.on("exit", code => { process.exitCode = code ?? 1; });
       COPILOT_PROVIDER_MODEL_ID: "gpt-5.3-codex", COPILOT_PROVIDER_API_KEY: "fixture",
       COPILOT_AUTO_UPDATE: "false", DO_NOT_TRACK: "1", NO_COLOR: "1",
     });
-    const exec = (_command, args, options) => new Promise((resolve, reject) => {
-      const child = execFile(command.file, [...command.args, ...args], { cwd: options.cwd, env, timeout: 10000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-        if (error && typeof error.code !== "number") reject(error);
-        else resolve({ code: error?.code ?? 0, stdout, stderr });
-      });
-      child.stdin.end();
-    });
+    const exec = (_command, args, options) => invocation = runCli(command, args, { cwd: options.cwd, env, signal: t.signal });
     const api = functionsFrom(source("write"), { exec, home: () => root }, ["writer", "prompt", "write"]);
     const marker = "literal & | < > % ! $ ' \" \\ $(not-a-command)";
     const text = api.prompt({ stat: "search.js | 2 +-", diff: `- return name.includes(query);\n+ return name.toLowerCase().includes(query.toLowerCase());\n+ // ${marker}`, added: "", earlier: [], branch: "fix/search-case" });
